@@ -1,0 +1,140 @@
+'use strict';
+
+// SQL scripts and stored code (MySQL/MariaDB, PostgreSQL, SQL Server, Oracle):
+// privileges, dangerous server features, file access and password handling. On
+// top of rules/sql.js.
+const { makeRuleSet, r } = require('../_builder');
+
+const INJ = 'A03:2021 – Injection';
+const CRYPTO = 'A02:2021 – Cryptographic Failures';
+const MISCONF = 'A05:2021 – Security Misconfiguration';
+const BAC = 'A01:2021 – Broken Access Control';
+const AUTH = 'A07:2021 – Identification and Authentication Failures';
+const LOGGING = 'A09:2021 – Security Logging and Monitoring Failures';
+
+const SQL = { languages: ['sql'] };
+
+module.exports = [
+  ...makeRuleSet({ ...SQL, category: 'Excessive Privileges', owasp: BAC, cwe: 'CWE-250' }, [
+    r('sqlx-grant-server-admin-privilege', 'Server-wide administrative privilege granted', 'CWE-250', 'high', 'high',
+      /\bGRANT\s+(?:[\w\s,]*,\s*)?(?:SUPER|FILE|PROCESS|SHUTDOWN|RELOAD|CREATE\s+USER|GRANT\s+OPTION|DBA|SYSDBA|SYSADMIN|CONTROL\s+SERVER|ALTER\s+ANY\s+LOGIN|ANY\s+PRIVILEGE)\b/i,
+      'The account gets server-level powers (reading files, managing users, shutting down), far beyond what an application needs.',
+      'Grant only the table-level privileges the application uses (SELECT, INSERT, UPDATE, DELETE on its schema).',
+      ['GRANT FILE ON *.* TO \'app\'@\'%\';', 'GRANT DBA TO app_user;', 'GRANT CONTROL SERVER TO [app];'],
+      ['GRANT SELECT, INSERT, UPDATE ON shop.* TO \'app\'@\'10.0.%\';']),
+    r('sqlx-grant-any-object-privilege', 'Privilege granted on any object in the database', 'CWE-250', 'medium', 'high',
+      /\bGRANT\s+(?:SELECT|INSERT|UPDATE|DELETE|EXECUTE|ALTER|DROP|CREATE)\s+ANY\s+\w+/i,
+      'ANY privileges apply to every schema, including system and other applications\' tables.',
+      'Grant object privileges on specific schemas or tables.',
+      ['GRANT SELECT ANY TABLE TO reporting;'],
+      ['GRANT SELECT ON sales.orders TO reporting;']),
+    r('sqlx-role-superuser', 'Role created or altered as superuser', 'CWE-250', 'high', 'high',
+      /\b(?:CREATE|ALTER)\s+(?:USER|ROLE)\b[^;]*\b(?:SUPERUSER|BYPASSRLS|CREATEROLE)\b/i,
+      'Superusers bypass every permission check (and BYPASSRLS skips row-level security), so a compromised app account owns the whole server.',
+      'Use a regular role owning only the application schema.',
+      ['CREATE ROLE app LOGIN SUPERUSER PASSWORD :pw;', 'ALTER USER reporting BYPASSRLS;'],
+      ['CREATE ROLE app LOGIN NOSUPERUSER NOCREATEROLE;']),
+    r('sqlx-mssql-trustworthy-on', 'SQL Server database marked TRUSTWORTHY', 'CWE-250', 'high', 'high',
+      /\bSET\s+TRUSTWORTHY\s+ON\b/i,
+      'Code in a TRUSTWORTHY database can impersonate its owner at server level (often sa), a well-known privilege escalation.',
+      'Keep TRUSTWORTHY OFF and sign modules with certificates when cross-database access is needed.',
+      ['ALTER DATABASE AppDb SET TRUSTWORTHY ON;'],
+      ['ALTER DATABASE AppDb SET TRUSTWORTHY OFF;']),
+    r('sqlx-security-definer-no-search-path', 'SECURITY DEFINER function without a fixed search_path', 'CWE-427', 'medium', 'medium',
+      /\bSECURITY\s+DEFINER\b(?![\s\S]{0,400}?\bSET\s+search_path\b)/i,
+      'The function runs with its owner\'s rights but resolves unqualified names through the caller\'s search_path, so a user can plant objects that it then executes.',
+      'Add SET search_path = pg_catalog, pg_temp (and schema-qualify objects).',
+      ['CREATE FUNCTION add_credit(uid int) RETURNS void\nLANGUAGE plpgsql SECURITY DEFINER AS $$\nBEGIN\n  UPDATE accounts SET credit = credit + 1 WHERE id = uid;\nEND $$;'],
+      ['CREATE FUNCTION add_credit(uid int) RETURNS void\nLANGUAGE plpgsql SECURITY DEFINER\nSET search_path = pg_catalog, pg_temp AS $$\nBEGIN\n  UPDATE public.accounts SET credit = credit + 1 WHERE id = uid;\nEND $$;'],
+      { cwe: 'CWE-427', spansLines: true, windowSize: 12 }),
+    r('sqlx-untrusted-procedural-language', 'Function written in an untrusted procedural language', 'CWE-250', 'medium', 'medium',
+      /\bLANGUAGE\s+'?(?:plpythonu|plpython2u|plpython3u|plperlu|pltclu|plsh)\b/i,
+      'Untrusted languages run with the database server\'s operating-system privileges, so any SQL injection into them becomes code execution.',
+      'Use trusted languages (plpgsql, plperl) or move the logic into the application.',
+      ['CREATE FUNCTION run(cmd text) RETURNS text LANGUAGE plpython3u AS $$ import os; return os.popen(cmd).read() $$;'],
+      ['CREATE FUNCTION total(a int, b int) RETURNS int LANGUAGE plpgsql AS $$ BEGIN RETURN a + b; END $$;'])
+  ]),
+  ...makeRuleSet({ ...SQL, category: 'Security Misconfiguration', owasp: MISCONF }, [
+    r('sqlx-mssql-dangerous-feature-enabled', 'Dangerous SQL Server feature enabled', 'CWE-250', 'high', 'high',
+      /\bsp_configure\s+'(?:Ole Automation Procedures|clr enabled|external scripts enabled|Ad Hoc Distributed Queries)'\s*,\s*1\b|\bsp_configure\s+'clr strict security'\s*,\s*0\b/i,
+      'OLE automation, CLR, external scripts and ad hoc distributed queries let SQL code run programs or reach other servers.',
+      'Keep these options disabled; enable them only temporarily with strict controls.',
+      ['EXEC sp_configure \'Ole Automation Procedures\', 1;', 'EXEC sp_configure \'clr strict security\', 0;'],
+      ['EXEC sp_configure \'Ole Automation Procedures\', 0;'],
+      { category: 'Excessive Privileges', owasp: BAC, cwe: 'CWE-250' }),
+    r('sqlx-mssql-dangerous-procedures', 'Registry, file system or OLE procedure called', 'CWE-250', 'medium', 'medium',
+      /\b(?:xp_regwrite|xp_regread|xp_regdeletekey|xp_dirtree|xp_fileexist|xp_subdirs|sp_OACreate|sp_OAMethod|sp_addextendedproc|xp_servicecontrol)\b/i,
+      'These procedures reach the host registry, file system or COM objects, and are standard post-exploitation tools.',
+      'Remove the calls and revoke EXECUTE on these procedures from application logins.',
+      ['EXEC master..xp_dirtree \'\\\\fileserver\\share\';', 'EXEC sp_OACreate \'WScript.Shell\', @shell OUT;'],
+      ['EXEC dbo.usp_archive_orders @before = @cutoff;'],
+      { category: 'Excessive Privileges', owasp: BAC, cwe: 'CWE-250' }),
+    r('sqlx-mssql-sa-login-enabled', 'sa login enabled', 'CWE-1392', 'medium', 'high',
+      /\bALTER\s+LOGIN\s+\[?sa\]?\s+ENABLE\b/i,
+      'sa is the best-known SQL Server account and the first target of password guessing.',
+      'Keep sa disabled (and renamed); use named administrator accounts.',
+      ['ALTER LOGIN [sa] ENABLE;'],
+      ['ALTER LOGIN [sa] DISABLE;'],
+      { category: 'Broken Authentication', owasp: AUTH, cwe: 'CWE-1392' }),
+    r('sqlx-mysql-local-infile-enabled', 'MySQL local_infile enabled', 'CWE-73', 'medium', 'high',
+      /\bSET\s+(?:GLOBAL\s+|PERSIST\s+)?local_infile\s*=\s*(?:1|ON|TRUE)\b/i,
+      'With local_infile, a malicious or compromised server can read files from clients (LOAD DATA LOCAL INFILE).',
+      'Keep local_infile disabled on servers and clients.',
+      ['SET GLOBAL local_infile = 1;'],
+      ['SET GLOBAL local_infile = 0;'],
+      { cwe: 'CWE-73' }),
+    r('sqlx-audit-disabled', 'Database auditing turned off', 'CWE-778', 'medium', 'high',
+      /\bALTER\s+SERVER\s+AUDIT\s+\[?\w+\]?\s+WITH\s*\(\s*STATE\s*=\s*OFF\s*\)|\bNOAUDIT\b|\bSET\s+(?:GLOBAL\s+)?general_log\s*=\s*(?:0|OFF)\b(?=[^;]*;\s*--\s*audit)/i,
+      'Activity is no longer recorded, which hides misuse and blinds incident response.',
+      'Keep server audits enabled and alert on attempts to disable them.',
+      ['ALTER SERVER AUDIT [AppAudit] WITH (STATE = OFF);', 'NOAUDIT SELECT TABLE;'],
+      ['ALTER SERVER AUDIT [AppAudit] WITH (STATE = ON);'],
+      { owasp: LOGGING, cwe: 'CWE-778' })
+  ]),
+  ...makeRuleSet({ ...SQL, category: 'Broken Authentication', owasp: AUTH }, [
+    r('sqlx-user-empty-password', 'Database user created with an empty password', 'CWE-521', 'high', 'high',
+      /\bIDENTIFIED\s+BY\s+''|\bWITH\s+PASSWORD\s*=?\s*''|\bPASSWORD\s+''(?=\s*[;,])/i,
+      'Anyone who can reach the database can log in as this user.',
+      'Set a strong generated password or use certificate / IAM authentication.',
+      ['CREATE USER \'report\'@\'%\' IDENTIFIED BY \'\';', 'CREATE LOGIN report WITH PASSWORD = \'\';'],
+      ['CREATE USER \'report\'@\'10.0.%\' IDENTIFIED WITH caching_sha2_password BY :report_password;'],
+      { cwe: 'CWE-521' }),
+    r('sqlx-user-any-host', 'MySQL account allowed from any host', 'CWE-284', 'medium', 'medium',
+      /\b(?:CREATE|ALTER)\s+USER\s+'[^']+'@'%'|\bGRANT\b[^;]*\bTO\s+'[^']+'@'%'/i,
+      'The account accepts connections from any address, so a leaked password works from anywhere.',
+      'Restrict the host part to the application network (\'app\'@\'10.0.%\').',
+      ['CREATE USER \'app\'@\'%\' IDENTIFIED BY :pw;'],
+      ['CREATE USER \'app\'@\'10.0.%\' IDENTIFIED BY :pw;'],
+      { owasp: BAC, cwe: 'CWE-284' }),
+    r('sqlx-weak-password-hash', 'Password hashed with MD5/SHA1/PASSWORD() in SQL', 'CWE-916', 'high', 'medium',
+      /\b(?:MD5|SHA1|SHA|OLD_PASSWORD|PASSWORD)\s*\(\s*(?:@|:|\$)?\w*pass(?:word|wd)?\w*\s*\)/i,
+      'Fast or legacy hashes let attackers crack leaked passwords quickly.',
+      'Hash passwords in the application with bcrypt, scrypt or Argon2 and store only the result.',
+      ['UPDATE users SET pwd = MD5(@password) WHERE id = @id;', 'INSERT INTO accounts (login, pass) VALUES (:login, SHA1(:password));'],
+      ['UPDATE users SET password_hash = :bcrypt_hash WHERE id = :id;'],
+      { category: 'Weak Cryptography', owasp: CRYPTO, cwe: 'CWE-916' }),
+    r('sqlx-plaintext-password-column', 'Table column for plaintext passwords', 'CWE-256', 'low', 'low',
+      /\b(?:password|passwd|pwd|user_password)\s+(?:VARCHAR|NVARCHAR|CHAR|TEXT|STRING)\b(?!\s*\(\s*(?:60|64|72|97|128|255)\s*\))/i,
+      'A column named password suggests credentials are stored as entered; check that only a salted password hash is stored.',
+      'Store a bcrypt/Argon2 hash in a column such as password_hash.',
+      ['CREATE TABLE users (id INT PRIMARY KEY, email VARCHAR(200), password VARCHAR(30));'],
+      ['CREATE TABLE users (id INT PRIMARY KEY, email VARCHAR(200), password_hash VARCHAR(100));'],
+      { owasp: CRYPTO, cwe: 'CWE-256' })
+  ]),
+  ...makeRuleSet({ ...SQL, category: 'Command Injection', owasp: INJ }, [
+    r('sqlx-postgres-copy-program', 'COPY ... PROGRAM runs a shell command', 'CWE-78', 'high', 'medium',
+      /\bCOPY\s+[\w."]+(?:\s*\([^)]*\))?\s+(?:FROM|TO)\s+PROGRAM\b/i,
+      'The database server runs the given command with its operating-system account; built from data, this is command injection.',
+      'Avoid COPY PROGRAM; load data from files staged by the application or use client-side \\copy.',
+      ['COPY import_rows FROM PROGRAM \'curl -s https://example.com/data.csv\' WITH (FORMAT csv);'],
+      ['COPY import_rows FROM \'/var/lib/postgresql/import/data.csv\' WITH (FORMAT csv);'],
+      { cwe: 'CWE-78' }),
+    r('sqlx-file-read-write-functions', 'SQL reads or writes server files', 'CWE-73', 'medium', 'medium',
+      /\bINTO\s+(?:OUT|DUMP)FILE\s+'|\bLOAD_FILE\s*\(|\bLOAD\s+DATA\s+LOCAL\s+INFILE\b|\bpg_read_(?:server_)?file\s*\(|\blo_(?:import|export)\s*\(|\bOPENROWSET\s*\(\s*BULK\b|\bUTL_FILE\.FOPEN\s*\(/i,
+      'These functions touch the server file system; with injection or broad privileges they are used to read secrets or drop web shells.',
+      'Revoke FILE / pg_read_server_files privileges from application accounts and keep file operations out of SQL.',
+      ['SELECT * FROM users INTO OUTFILE \'/var/www/html/u.txt\';', 'SELECT pg_read_file(\'/etc/passwd\');'],
+      ['SELECT id, email FROM users WHERE id = $1;'],
+      { category: 'Path Traversal', owasp: BAC, cwe: 'CWE-73' })
+  ])
+];

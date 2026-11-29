@@ -1,0 +1,223 @@
+'use strict';
+
+// Scala: JVM security APIs in Scala syntax, Play, Akka HTTP, Slick, Doobie,
+// Anorm, Spark SQL, scala.sys.process, jwt-scala. On top of rules/scala.js.
+const { makeRuleSet, r } = require('../_builder');
+
+const INJ = 'A03:2021 – Injection';
+const CRYPTO = 'A02:2021 – Cryptographic Failures';
+const MISCONF = 'A05:2021 – Security Misconfiguration';
+const BAC = 'A01:2021 – Broken Access Control';
+const AUTH = 'A07:2021 – Identification and Authentication Failures';
+const INTEG = 'A08:2021 – Software and Data Integrity Failures';
+const LOGGING = 'A09:2021 – Security Logging and Monitoring Failures';
+const SSRF = 'A10:2021 – Server-Side Request Forgery (SSRF)';
+
+const SC = { languages: ['scala'] };
+const SREQ = String.raw`(?:\brequest\.(?:getQueryString|queryString|body\.asFormUrlEncoded|headers\.get)\b|\brequest\.getParameter\s*\()`;
+
+module.exports = [
+  // ---------------------------------------------------------------- SQL
+  ...makeRuleSet({ ...SC, category: 'SQL Injection', owasp: INJ, cwe: 'CWE-89' }, [
+    r('scala-slick-raw-splice', 'Slick or Doobie raw splice in a SQL interpolator', 'CWE-89', 'high', 'high',
+      /\bsql[uq]?"[^"\n]*#\$|\bFragment\.const0?\s*\(\s*(?:s"[^"\n]*\$|[^)\n]*\+)/,
+      '#$ (Slick) and Fragment.const (Doobie) insert the value as raw SQL text instead of a bind parameter.',
+      'Use $value (bound) in sql"..." interpolators; map identifiers such as ORDER BY columns through an allowlist.',
+      ['sql"SELECT * FROM users WHERE name = \'#$name\'".as[User]', 'val frag = Fragment.const(s"ORDER BY $column")'],
+      ['sql"SELECT * FROM users WHERE name = $name".as[User]', 'val frag = fr"ORDER BY" ++ Fragment.const(allowedColumns(column))']),
+    r('scala-s-interpolated-sql', 'SQL built with the s"" interpolator', 'CWE-89', 'high', 'medium',
+      /\bs"\s*(?:SELECT\b[^"\n]*\bFROM\b|INSERT\s+INTO\b|UPDATE\s+\w+\s+SET\b|DELETE\s+FROM\b|MERGE\s+INTO\b)[^"\n]*\$(?:\{|[a-zA-Z_])/i,
+      's"" pastes values into the SQL text, so a user-controlled value changes the query (Anorm SQL(s"..."), Spark spark.sql(s"..."), JDBC).',
+      'Use bound parameters: Anorm SQL"... {id}".on("id" -> id), Slick/Doobie sql"... $id", or PreparedStatement.',
+      ['val rows = spark.sql(s"SELECT * FROM events WHERE user = \'$user\'")', 'SQL(s"DELETE FROM sessions WHERE id = ${sid}").execute()'],
+      ['SQL("DELETE FROM sessions WHERE id = {id}").on("id" -> sid).execute()', 'val rows = spark.sql("SELECT * FROM events WHERE user = ?")'])
+  ]),
+
+  // ---------------------------------------------------------------- command and code execution
+  ...makeRuleSet({ ...SC, category: 'Command Injection', owasp: INJ, cwe: 'CWE-78' }, [
+    r('scala-sys-process-interpolated', 'scala.sys.process command built from a string', 'CWE-78', 'high', 'medium',
+      /\bs"[^"\n]*\$[^"\n]*"\s*\.!!?|\b(?:Process|stringToProcess)\s*\(\s*s"[^"\n]*\$|"[^"\n]*"\s*\+\s*\w+\s*\)?\s*\.!!?(?!\w)/,
+      'A command string is split on spaces (and run through a shell with "sh -c"), so interpolated values can add arguments or commands.',
+      'Pass a Seq of arguments: Seq("convert", input, output).!',
+      ['val out = s"git log $branch".!!', 'val p = Process(s"convert $file out.png")'],
+      ['val out = Seq("git", "log", branch).!!', 'val p = Process(Seq("convert", file, "out.png"))'])
+  ]),
+  r('scala-toolbox-eval', 'Scala code compiled and evaluated at run time', 'CWE-95', 'high', 'medium',
+    /\.eval\s*\(\s*\w+\.parse\s*\(|\.compile\s*\(\s*\w+\.parse\s*\(/,
+    'The ToolBox compiles and runs Scala source; if the source can be influenced by users, they run code in the JVM.',
+    'Avoid runtime compilation of external input; offer a restricted DSL instead.',
+    ['val result = tb.eval(tb.parse(code))'],
+    ['val result = evaluator.evaluate(parsedExpression)'],
+    { ...SC, category: 'Code Injection', owasp: INJ }),
+  r('scala-class-forname-request', 'Class loaded by a name from the request', 'CWE-470', 'high', 'high',
+    new RegExp(String.raw`\bClass\.forName\s*\(\s*${SREQ}`),
+    'The request chooses which class is loaded, which can reach gadgets or internal components.',
+    'Map the value to an explicit set of allowed implementations.',
+    ['val impl = Class.forName(request.getQueryString("type").get)'],
+    ['val impl = handlers(request.getQueryString("type").getOrElse("default"))'],
+    { ...SC, category: 'Unsafe Reflection', owasp: INJ }),
+
+  // ---------------------------------------------------------------- web
+  ...makeRuleSet({ ...SC, category: 'XSS', owasp: INJ, cwe: 'CWE-79' }, [
+    r('scala-play-html-string', 'HTML built as a string and served as text/html', 'CWE-79', 'medium', 'medium',
+      /\bOk\s*\(\s*(?:s"[^"\n]*<[a-zA-Z][^"\n]*\$|"[^"\n]*<[a-zA-Z][^"\n]*"\s*\+)[^\n]*\)\s*\.as\s*\(\s*(?:HTML|"text\/html[^"\n]*")\s*\)/,
+      'Values interpolated into hand-built HTML are not escaped; if any comes from users, it is an XSS.',
+      'Render a Twirl template (auto-escaped) or escape values with HtmlFormat.escape.',
+      ['Ok(s"<h1>Hello $name</h1>").as(HTML)'],
+      ['Ok(views.html.hello(name))'])
+  ]),
+  r('scala-redirect-request', 'Redirect to a URL taken from the request', 'CWE-601', 'medium', 'high',
+    new RegExp(String.raw`\bRedirect\s*\(\s*${SREQ}|\bredirect\s*\(\s*${SREQ}`),
+    'The redirect target is controlled by the request, enabling phishing links on your domain.',
+    'Redirect to reverse routes, or check the target against an allowlist (or require a relative path).',
+    ['Redirect(request.getQueryString("next").getOrElse("/"))'],
+    ['Redirect(routes.HomeController.index())'],
+    { ...SC, category: 'Open Redirect', owasp: BAC }),
+  r('scala-file-from-request', 'File path built from request data', 'CWE-22', 'high', 'high',
+    new RegExp(String.raw`\bnew\s+File\s*\([^)\n]*${SREQ}|\bPaths\.get\s*\([^)\n]*${SREQ}`),
+    'The request controls part of the path, so ../ sequences can read or write other files.',
+    'Use only the file name (Paths.get(x).getFileName), resolve against a base directory and verify the result stays inside it.',
+    ['Ok.sendFile(new File("/srv/reports/" + request.getQueryString("f").get))'],
+    ['Ok.sendFile(new File("/srv/reports", reports(id)))'],
+    { ...SC, category: 'Path Traversal', owasp: BAC }),
+  r('scala-ws-url-request', 'Outbound request to a URL taken from the request', 'CWE-918', 'high', 'high',
+    new RegExp(String.raw`\bws\.url\s*\(\s*${SREQ}|\bSource\.fromURL\s*\(\s*${SREQ}`),
+    'The server fetches an address chosen by the client, reaching internal services and cloud metadata endpoints.',
+    'Allow only known hosts and refuse private and link-local addresses.',
+    ['ws.url(request.getQueryString("url").get).get()'],
+    ['ws.url(s"https://api.example.com/items/$id").get()'],
+    { ...SC, category: 'Server-Side Request Forgery', owasp: SSRF }),
+  r('scala-regex-from-request', 'Regular expression compiled from request data', 'CWE-1333', 'medium', 'high',
+    new RegExp(String.raw`^(?![^\n]*\b(?:Regex|Pattern)\.quote\s*\()[^\n]*?(?:${SREQ}[^\n]*?\.r\b(?!\w)|\bPattern\.compile\s*\(\s*${SREQ})`),
+    'Users can submit a pattern with catastrophic backtracking (ReDoS) or change what the match accepts.',
+    'Quote the input with Pattern.quote / Regex.quote, or avoid regular expressions for user search terms.',
+    ['val re = request.getQueryString("pattern").getOrElse("").r'],
+    ['val re = Regex.quote(request.getQueryString("q").getOrElse("")).r'],
+    { ...SC, category: 'Regular Expression Injection (ReDoS)', owasp: INJ }),
+
+  // ---------------------------------------------------------------- crypto and TLS
+  ...makeRuleSet({ ...SC, category: 'Weak Cryptography', owasp: CRYPTO }, [
+    r('scala-weak-cipher', 'Cipher.getInstance() with DES, RC4, Blowfish or ECB', 'CWE-327', 'high', 'high',
+      /\bCipher\.getInstance\s*\(\s*"(?:DES|DESede|TripleDES|RC2|RC4|ARCFOUR|Blowfish|AES"|[A-Za-z0-9]+\/ECB\/)/i,
+      'These ciphers are broken or have 64-bit blocks, and ECB mode (also the default for "AES") leaks plaintext patterns.',
+      'Use AES/GCM/NoPadding with a random 12-byte IV.',
+      ['val c = Cipher.getInstance("DESede/CBC/PKCS5Padding")', 'val c = Cipher.getInstance("AES/ECB/PKCS5Padding")', 'val c = Cipher.getInstance("AES")'],
+      ['val c = Cipher.getInstance("AES/GCM/NoPadding")']),
+    r('scala-static-iv', 'Constant or all-zero IV / nonce', 'CWE-329', 'high', 'high',
+      /\bnew\s+(?:IvParameterSpec|GCMParameterSpec)\s*\(\s*(?:\d+\s*,\s*)?(?:"[^"\n]*"\.getBytes|new\s+Array\[Byte\]\s*\(\s*\d+\s*\)|Array\[Byte\]\s*\(|Array\.fill)/,
+      'A fixed IV makes encryption deterministic, and a reused GCM nonce breaks confidentiality and integrity.',
+      'Generate a random IV for every message with SecureRandom and store it next to the ciphertext.',
+      ['val iv = new IvParameterSpec(new Array[Byte](16))', 'val spec = new GCMParameterSpec(128, "fixed-nonce!".getBytes)'],
+      ['val iv = new Array[Byte](12)\nrandom.nextBytes(iv)\nval spec = new GCMParameterSpec(128, iv)'],
+      { cwe: 'CWE-329' }),
+    r('scala-hardcoded-key-spec', 'Encryption key written in the source code', 'CWE-321', 'high', 'high',
+      /\bnew\s+SecretKeySpec\s*\(\s*"[^"\n]+"\.getBytes/,
+      'The key ships with the application and is shared by every installation.',
+      'Load keys from configuration backed by a secret store.',
+      ['val key = new SecretKeySpec("0123456789abcdef".getBytes, "AES")'],
+      ['val key = new SecretKeySpec(keyProvider.dataKey(), "AES")'],
+      { category: 'Hardcoded Secrets', cwe: 'CWE-321' }),
+    r('scala-pbe-low-iterations', 'PBKDF2 with fewer than 10,000 iterations', 'CWE-916', 'medium', 'high',
+      /\bnew\s+PBEKeySpec\s*\([^,\n]+,[^,\n]+,\s*\d{1,4}\s*[,)]/,
+      'Few iterations make brute-forcing passwords from derived keys cheap.',
+      'Use at least 600,000 iterations with PBKDF2-SHA256, or Argon2id.',
+      ['val spec = new PBEKeySpec(password, salt, 1000, 256)'],
+      ['val spec = new PBEKeySpec(password, salt, 600000, 256)'])
+  ]),
+  ...makeRuleSet({ ...SC, category: 'Insecure TLS / Crypto Configuration', owasp: CRYPTO }, [
+    r('scala-akka-ssl-loose', 'Akka SSL loose settings disable verification', 'CWE-295', 'high', 'high',
+      /\bwithDisableHostnameVerification\s*\(\s*true\s*\)|\bwithAcceptAnyCertificate\s*\(\s*true\s*\)|\bwithDisableSNI\s*\(\s*true\s*\)/,
+      'Certificates or host names are no longer checked, so TLS connections can be intercepted.',
+      'Remove the loose settings and configure trust stores for private CAs.',
+      ['AkkaSSLConfig().mapSettings(s => s.withLoose(s.loose.withDisableHostnameVerification(true)))'],
+      ['AkkaSSLConfig()']),
+    r('scala-weak-tls-context', 'SSLContext for SSL or TLS 1.0/1.1', 'CWE-327', 'high', 'high',
+      /\bSSLContext\.getInstance\s*\(\s*"(?:SSL|SSLv[23]|TLSv1|TLSv1\.1)"\s*\)/,
+      'These protocol versions have known attacks and are disabled by modern servers.',
+      'Use SSLContext.getInstance("TLSv1.3") or "TLS" with platform defaults.',
+      ['val ctx = SSLContext.getInstance("TLSv1.1")'],
+      ['val ctx = SSLContext.getInstance("TLSv1.3")']),
+    r('scala-hostname-verifier-allow-all', 'Hostname verification disabled', 'CWE-297', 'high', 'high',
+      /\bverify\s*\([^)\n]*\)\s*(?::\s*Boolean\s*)?=\s*true\b|\bNoopHostnameVerifier\b/,
+      'Certificates issued for any host are accepted, so another valid certificate can impersonate the server.',
+      'Keep the default hostname verifier.',
+      ['override def verify(hostname: String, session: SSLSession): Boolean = true'],
+      ['override def verify(hostname: String, session: SSLSession): Boolean = defaultVerifier.verify(hostname, session)'])
+  ]),
+  r('scala-secure-random-fixed-seed', 'SecureRandom seeded with a constant', 'CWE-336', 'medium', 'high',
+    /\bnew\s+SecureRandom\s*\(\s*"[^"\n]*"\.getBytes|\.setSeed\s*\(\s*\d+L?\s*\)/,
+    'A constant seed can make SecureRandom output predictable on some providers.',
+    'Use new SecureRandom() without a seed.',
+    ['val rng = new SecureRandom("seed".getBytes)', 'rng.setSeed(12345L)'],
+    ['val rng = new SecureRandom()'],
+    { ...SC, category: 'Insecure Randomness', owasp: CRYPTO }),
+
+  // ---------------------------------------------------------------- auth, JWT, cookies
+  ...makeRuleSet({ ...SC, category: 'JWT Misconfiguration', owasp: AUTH }, [
+    r('scala-jwt-hardcoded-secret', 'JWT secret written in the source code', 'CWE-798', 'high', 'high',
+      /\bJwt(?:Json|Circe|PlayJson|Spray)?\.(?:encode|decode\w*)\s*\([^\n]*,\s*"[^"\n]{3,}"\s*,\s*(?:Seq\s*\(\s*)?JwtAlgorithm\./,
+      'Anyone who reads the code can sign or forge tokens.',
+      'Load the key from configuration backed by a secret store and rotate the exposed one.',
+      ['val token = Jwt.encode(claim, "my-secret-key", JwtAlgorithm.HS256)'],
+      ['val token = Jwt.encode(claim, config.get[String]("jwt.secret"), JwtAlgorithm.HS256)'],
+      { category: 'Hardcoded Secrets', cwe: 'CWE-798' }),
+    r('scala-jwt-signature-off', 'JWT decoded without verifying the signature', 'CWE-347', 'high', 'high',
+      /\bJwtOptions\s*\(\s*(?:[^)\n]*,\s*)?signature\s*=\s*false/,
+      'Tokens are accepted without signature checks, so anyone can forge claims.',
+      'Keep signature verification on and pass the expected algorithms.',
+      ['Jwt.decode(token, JwtOptions(signature = false))'],
+      ['Jwt.decode(token, key, Seq(JwtAlgorithm.HS256))'],
+      { cwe: 'CWE-347' })
+  ]),
+  r('scala-cookie-flags-disabled', 'Cookie created with secure or httpOnly disabled', 'CWE-614', 'medium', 'high',
+    /\bCookie\s*\([^\n]*\b(?:secure|httpOnly)\s*=\s*false\b/,
+    'The cookie can travel over plain HTTP or be read by JavaScript.',
+    'Set secure = true and httpOnly = true for session cookies.',
+    ['Ok("done").withCookies(Cookie("session", id, secure = false, httpOnly = true))'],
+    ['Ok("done").withCookies(Cookie("session", id, secure = true, httpOnly = true))'],
+    { ...SC, category: 'Insecure Cookie / Session', owasp: MISCONF }),
+  r('scala-digest-compare-timing', 'MAC or signature compared with == or sameElements', 'CWE-208', 'medium', 'medium',
+    /\b\w*(?:[sS]ignature|[mM]ac|HMAC|[hH]mac|[dD]igest|[tT]oken)\s*(?:==|!=)\s*(?!null\b|true\b|false\b|["'\d])[\w(]|\b\w*(?:[sS]ignature|[mM]ac|HMAC|[hH]mac|[dD]igest)\.sameElements\s*\(/,
+    'These comparisons return early on the first difference, leaking through timing how much of a forged value matches.',
+    'Use MessageDigest.isEqual for byte arrays.',
+    ['if (signature != expectedSignature) Forbidden', 'computedMac.sameElements(receivedMac)'],
+    ['MessageDigest.isEqual(computedMac, receivedMac)'],
+    { ...SC, category: 'Broken Authentication', owasp: AUTH }),
+
+  // ---------------------------------------------------------------- data handling
+  r('scala-xml-default-parser', 'scala.xml parser used on external input', 'CWE-611', 'medium', 'low',
+    /\bXML\.(?:loadString|load|loadFile)\s*\((?![^\n]*withSAXParser)/,
+    'Older scala-xml versions use a SAX parser that resolves external entities; parsing untrusted XML can disclose files (XXE).',
+    'Upgrade scala-xml to 2.x or use XML.withSAXParser(factory) with disallow-doctype-decl enabled.',
+    ['val doc = XML.loadString(body)'],
+    ['val doc = XML.withSAXParser(secureFactory.newSAXParser()).loadString(body)'],
+    { ...SC, category: 'XXE', owasp: MISCONF }),
+  r('scala-zip-entry-path', 'Archive entry name used as a file path without a check', 'CWE-22', 'high', 'medium',
+    /\bnew\s+File\s*\(\s*\w+\s*,\s*\w+\.getName(?:\s*\(\s*\))?\s*\)(?![\s\S]{0,400}?(?:getCanonicalPath|toRealPath|normalize\s*\(\s*\)|startsWith))/,
+    'Entries named ../../file write outside the extraction directory (Zip Slip).',
+    'Compare the canonical path of the target with the destination directory before writing.',
+    ['val out = new File(dest, entry.getName)\nFiles.copy(zis, out.toPath)'],
+    ['val out = new File(dest, entry.getName)\nrequire(out.getCanonicalPath.startsWith(dest.getCanonicalPath + File.separator))'],
+    { ...SC, category: 'Zip Slip / Archive Path Traversal', owasp: BAC, spansLines: true, windowSize: 8 }),
+  r('scala-log-sensitive', 'Secret interpolated into a log message', 'CWE-532', 'medium', 'medium',
+    /\b(?:log|logger)\.(?:info|debug|warn|error|trace)\s*\([^\n]*s"[^"\n]*\$\{?[\w.]*?(?:[pP]assword|[pP]asswd|[tT]oken|[sS]ecret|[aA]piKey)\b/,
+    'Credentials written to logs end up in files and log platforms readable by many people.',
+    'Log identifiers only; never interpolate credentials.',
+    ['logger.info(s"login ${user.name} with password $password")'],
+    ['logger.info(s"login ${user.name}")'],
+    { ...SC, category: 'Sensitive Data Exposure', owasp: LOGGING }),
+  r('play-filters-disabled', 'Play security filters disabled in configuration', 'CWE-693', 'medium', 'high',
+    /\bplay\.filters\.disabled\s*\+=\s*"?play\.filters\.(?:csrf\.CSRFFilter|headers\.SecurityHeadersFilter|hosts\.AllowedHostsFilter)/,
+    'The CSRF, security headers or allowed-hosts filter is turned off for the whole application.',
+    'Keep the filters enabled; exempt individual routes with the nocsrf modifier only when needed.',
+    [{ lang: 'config', code: 'play.filters.disabled += play.filters.csrf.CSRFFilter' }],
+    [{ lang: 'config', code: 'play.filters.enabled += play.filters.csrf.CSRFFilter' }],
+    { languages: ['config', 'scala'], category: 'Security Misconfiguration', owasp: MISCONF }),
+  r('scala-object-mapper-default-typing', 'Jackson default typing enabled from Scala', 'CWE-502', 'high', 'medium',
+    /\.(?:enableDefaultTyping|activateDefaultTyping)\s*\(/,
+    'Polymorphic default typing lets JSON choose classes to instantiate, enabling gadget-chain attacks.',
+    'Remove default typing or restrict it with a PolymorphicTypeValidator allowlist.',
+    ['mapper.activateDefaultTyping(LaissezFaireSubTypeValidator.instance)'],
+    ['val mapper = JsonMapper.builder().addModule(DefaultScalaModule).build()'],
+    { ...SC, category: 'Insecure Deserialization', owasp: INTEG })
+];

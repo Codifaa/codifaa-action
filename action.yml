@@ -1,0 +1,178 @@
+name: 'Codifaa SAST Scan'
+description: 'Static application security testing: 2,509 security rules for 42 languages and file formats, with data-flow tracking. Your code is scanned inside your own CI runner and is never sent to Codifaa.'
+author: 'Technologies Codifaa'
+
+branding:
+  icon: 'shield'
+  color: 'green'
+
+inputs:
+  path:
+    description: 'Path to scan, relative to the repository root. It must stay inside the repository (symbolic links included).'
+    required: false
+    default: '.'
+  fail-on:
+    description: 'Minimum severity that fails the build: critical, high, medium, or low.'
+    required: false
+    default: 'high'
+  license-key:
+    description: 'Codifaa Pro or Max license key. Pass it from a repository secret, never hardcode it in the workflow file. At each scan it is sent to the Codifaa license check (codifaa.com), which checks it with Stripe and counts the scan in the key''s daily scans. When codifaa.com does not answer, or says too many checks come from this network, the scan waits and asks again, then stops without scanning. Your code is never sent.'
+    required: true
+  upload-sarif:
+    description: 'Upload the findings to your repository''s GitHub Security tab (requires security-events: write permission on the workflow).'
+    required: false
+    default: 'true'
+  compliance-report:
+    description: 'Also write a compliance mapping report (ISO/IEC 27001 and 27002, NIST SSDF and SP 800-53, CWE Top 25, SOC 2 and SOC 3, PCI DSS) to this file, inside the repository: HTML, or JSON if the name ends in .json. Empty: no report. Indicative, not a certification; contains no source code.'
+    required: false
+    default: ''
+  compliance-lang:
+    description: 'Language of the compliance report: en or fr.'
+    required: false
+    default: 'en'
+  check-packages:
+    description: 'Also check that the npm and PyPI packages the code imports, installs or lists in its manifests exist (names an AI assistant invented, packages removed for malware, packages created in the last 90 days). The runner asks registry.npmjs.org and pypi.org directly, with package names only, never source code.'
+    required: false
+    default: 'false'
+  dast-url:
+    description: 'Max and Enterprise only. Also run the passive DAST on this address (https://...): a site you own or have written permission to test, that serves its verification file (codifaa dast <url> --print-token gives the line). The runner sends at most 10 ordinary requests to it, no attack. Counts as one more scan. Empty: no DAST.'
+    required: false
+    default: ''
+  dast-authorized:
+    description: 'Set to true to confirm that you own the site in dast-url, or have its owner''s written permission to test it. Without it, the DAST does not run.'
+    required: false
+    default: 'false'
+
+outputs:
+  sarif-file:
+    description: 'Path to the generated SARIF report.'
+    value: ${{ steps.scan.outputs.sarif-file }}
+  compliance-file:
+    description: 'Path to the compliance report, when compliance-report is set.'
+    value: ${{ steps.scan.outputs.compliance-file }}
+
+runs:
+  using: 'composite'
+  steps:
+    # The scanner shipped in this action (cli.js and server/engine, no npm
+    # package, no download) runs on the runner's own Node.js, so what runs is
+    # exactly the code of the action version you pinned.
+    #
+    # Inputs only reach the shell through env vars, never through ${{ }}
+    # substitution inside the script, so a value with quotes or $(...) can't
+    # become a command. The license key stays off the command line (the CLI
+    # reads CODIFAA_LICENSE_KEY).
+    #
+    # CODIFAA_WORKSPACE keeps the scan inside the repo: the CLI refuses a path
+    # to scan or a report file that leads outside it (symlinks resolved), and
+    # removes an old report itself after that check.
+    #
+    # continue-on-error on purpose: an exit code from findings still has to
+    # let the SARIF upload run, so results reach the Security tab even when
+    # the scan fails. The last step fails the build when it should.
+    - name: Run Codifaa
+      id: scan
+      shell: bash
+      continue-on-error: true
+      env:
+        CODIFAA_WORKSPACE: ${{ github.workspace }}
+        CODIFAA_TARGET: ${{ inputs.path }}
+        CODIFAA_FAIL_ON: ${{ inputs.fail-on }}
+        CODIFAA_LICENSE_KEY: ${{ inputs.license-key }}
+        CODIFAA_COMPLIANCE: ${{ inputs.compliance-report }}
+        CODIFAA_COMPLIANCE_LANG: ${{ inputs.compliance-lang }}
+        CODIFAA_CHECK_PACKAGES: ${{ inputs.check-packages }}
+      run: |
+        set +e
+        # an old report left in the repo must never get uploaded instead, and
+        # a link with that name is removed, never followed
+        rm -f codifaa-results.sarif
+        case "$CODIFAA_TARGET" in
+          -*) CODIFAA_TARGET="./$CODIFAA_TARGET" ;;
+        esac
+        EXTRA=()
+        if [ -n "$CODIFAA_COMPLIANCE" ]; then
+          # one line only, the name gets written to $GITHUB_OUTPUT below
+          case "$CODIFAA_COMPLIANCE" in
+            *$'\n'*|*$'\r'*) echo "compliance-report must be a single file name." >&2; exit 2 ;;
+          esac
+          EXTRA=("--compliance=$CODIFAA_COMPLIANCE" "--lang=$CODIFAA_COMPLIANCE_LANG")
+        fi
+        if [ "$CODIFAA_CHECK_PACKAGES" = "true" ]; then
+          EXTRA+=("--check-packages")
+        fi
+        node "$GITHUB_ACTION_PATH/cli.js" "$CODIFAA_TARGET" --format=sarif --output=codifaa-results.sarif --fail-on="$CODIFAA_FAIL_ON" "${EXTRA[@]}"
+        SCAN_EXIT=$?
+        set -e
+        echo "scan-exit-code=$SCAN_EXIT" >> "$GITHUB_OUTPUT"
+        if [ -f codifaa-results.sarif ]; then
+          echo "sarif-file=codifaa-results.sarif" >> "$GITHUB_OUTPUT"
+        fi
+        # only a report this scan wrote: the scan finished (exit code 0 or 1,
+        # or 2 with the SARIF written, when the package check couldn't reach
+        # npm or PyPI) and it's a regular file, never a link
+        if [ -n "$CODIFAA_COMPLIANCE" ] && { [ "$SCAN_EXIT" = "0" ] || [ "$SCAN_EXIT" = "1" ] || { [ "$SCAN_EXIT" = "2" ] && [ -f codifaa-results.sarif ]; }; } && [ -f "$CODIFAA_COMPLIANCE" ] && [ ! -L "$CODIFAA_COMPLIANCE" ]; then
+          echo "compliance-file=$CODIFAA_COMPLIANCE" >> "$GITHUB_OUTPUT"
+        fi
+
+    # The DAST (Max and Enterprise), only when dast-url is set. The address
+    # reaches the CLI through an env var and must start with http:// or
+    # https://, so it can never be read as an option. Its report goes to the
+    # job summary; codifaa.com only gets the key and the word "dast".
+    - name: Run Codifaa DAST
+      id: dast
+      if: ${{ inputs.dast-url != '' }}
+      shell: bash
+      continue-on-error: true
+      env:
+        CODIFAA_WORKSPACE: ${{ github.workspace }}
+        CODIFAA_LICENSE_KEY: ${{ inputs.license-key }}
+        CODIFAA_DAST_URL: ${{ inputs.dast-url }}
+        CODIFAA_DAST_AUTHORIZED: ${{ inputs.dast-authorized }}
+        CODIFAA_FAIL_ON: ${{ inputs.fail-on }}
+      run: |
+        set +e
+        rm -f codifaa-dast.md
+        case "$CODIFAA_DAST_URL" in
+          http://*|https://*) ;;
+          *) echo "dast-url must start with https:// (or http://)." >&2; echo "dast-exit-code=2" >> "$GITHUB_OUTPUT"; exit 0 ;;
+        esac
+        AUTHORIZED=()
+        if [ "$CODIFAA_DAST_AUTHORIZED" = "true" ]; then
+          AUTHORIZED=("--authorized")
+        fi
+        node "$GITHUB_ACTION_PATH/cli.js" dast "$CODIFAA_DAST_URL" "${AUTHORIZED[@]}" --format=markdown --output=codifaa-dast.md --fail-on="$CODIFAA_FAIL_ON"
+        DAST_EXIT=$?
+        set -e
+        echo "dast-exit-code=$DAST_EXIT" >> "$GITHUB_OUTPUT"
+        if [ -f codifaa-dast.md ] && [ ! -L codifaa-dast.md ]; then
+          cat codifaa-dast.md >> "$GITHUB_STEP_SUMMARY"
+        fi
+
+    - name: Upload SARIF to GitHub Security tab
+      if: ${{ inputs.upload-sarif == 'true' && steps.scan.outputs.sarif-file != '' }}
+      # pinned to a commit (a tag can be moved): v4.39.1
+      uses: github/codeql-action/upload-sarif@9b3254085494b55a0f7c4c2b3d2d52cc712ce370 # v4.39.1
+      with:
+        sarif_file: codifaa-results.sarif
+
+    - name: Fail the build if Codifaa found qualifying issues
+      shell: bash
+      env:
+        SCAN_EXIT: ${{ steps.scan.outputs.scan-exit-code }}
+        DAST_URL: ${{ inputs.dast-url }}
+        DAST_EXIT: ${{ steps.dast.outputs.dast-exit-code }}
+      # the fail-on input isn't echoed: a line break in it would start a line
+      # GitHub reads as a command
+      run: |
+        if [ "$SCAN_EXIT" != "0" ]; then
+          echo "Codifaa stopped the build (exit code ${SCAN_EXIT:-none}): findings at or above fail-on, or a scan error shown above."
+          exit 1
+        fi
+        # asked for and not finished with 0 (findings, an error, or no exit
+        # code at all) fails the build too
+        if [ -n "$DAST_URL" ] && [ "$DAST_EXIT" != "0" ]; then
+          echo "Codifaa DAST stopped the build (exit code ${DAST_EXIT:-none}): findings at or above fail-on, or a DAST error shown above."
+          exit 1
+        fi
+

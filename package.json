@@ -1,0 +1,15 @@
+{
+  "name": "codifaa-action",
+  "version": "2.0.0",
+  "description": "Static application security testing (SAST): 2,509 security rules for 42 languages and file formats, flow-aware taint tracking and confidence scoring. The CLI (Pro and Max) scans on your own machine: your source code is never sent to Codifaa, and each scan checks your license key online.",
+  "author": "Technologies Codifaa",
+  "license": "UNLICENSED",
+  "private": true,
+  "bin": {
+    "codifaa": "./cli.js"
+  },
+  "dependencies": {},
+  "engines": {
+    "node": ">=18"
+  }
+}
