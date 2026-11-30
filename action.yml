@@ -1,5 +1,5 @@
 name: 'Codifaa SAST Scan'
-description: 'SAST, DAST, AI app security, checks for AI-invented packages and compliance reports in one step: 2,509 security rules for 42 languages and file formats. Your code never leaves your CI runner.'
+description: 'SAST, DAST and AI app security: 2,509 security rules for 42 languages. Your code never leaves your CI runner.'
 author: 'Technologies Codifaa'
 
 branding:
