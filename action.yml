@@ -1,5 +1,5 @@
 name: 'Codifaa SAST Scan'
-description: 'Static application security testing: 2,509 security rules for 42 languages and file formats, with data-flow tracking. Your code is scanned inside your own CI runner and is never sent to Codifaa.'
+description: 'SAST, DAST, AI app security, checks for AI-invented packages and compliance reports in one step: 2,509 security rules for 42 languages and file formats. Your code never leaves your CI runner.'
 author: 'Technologies Codifaa'
 
 branding:
@@ -35,7 +35,7 @@ inputs:
     required: false
     default: 'false'
   dast-url:
-    description: 'Max and Enterprise only. Also run the passive DAST on this address (https://...): a site you own or have written permission to test, that serves its verification file (codifaa dast <url> --print-token gives the line). The runner sends at most 10 ordinary requests to it, no attack. Counts as one more scan. Empty: no DAST.'
+    description: 'Max and Enterprise only. Also run the DAST on this address (https://...): a site you own or have written permission to test, that serves its verification file (codifaa dast <url> --print-token gives the line). The runner sends at most 10 ordinary requests to it, no attack. Counts as one more scan. Empty: no DAST.'
     required: false
     default: ''
   dast-authorized:
